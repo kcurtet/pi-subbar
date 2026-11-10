@@ -1,6 +1,6 @@
 # 002 — Tool `quota` para el agente
 
-Spec para [issue #1](https://github.com/kcurtet/pi-subbar/issues/1). Estado: builder-check OK (2 preguntas resueltas: refresh=bypass TTL con dedup; mcp fuera del veredicto).
+Spec para [issue #1](https://github.com/kcurtet/pi-subbar/issues/1). Estado: implementada (rama hd/quota-impl-2, builder + review 2 ejes + fixes), ver ledger `progress.md`.
 
 ## Contexto
 
