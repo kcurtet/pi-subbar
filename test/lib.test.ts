@@ -229,12 +229,11 @@ import { formatAge, quotaToolText, quotaVerdict } from "../lib.ts";
 
 /** Usage con ventanas custom y resets en el futuro (por defecto semanal ausente). */
 function qUsage(fiveHour: number, weekly?: number, mcp?: number): ZaiUsage {
-	return {
-		plan: undefined,
+	return usage({
 		fiveHour: { percent: fiveHour, resetsAtMs: NOW + HOUR },
 		weekly: weekly === undefined ? undefined : { percent: weekly, resetsAtMs: NOW + 5 * 24 * HOUR },
 		mcpMonthly: mcp === undefined ? undefined : { percent: mcp, resetsAtMs: NOW + 20 * 24 * HOUR },
-	};
+	});
 }
 
 test("quotaVerdict: umbrales del footer (<75 ok, 75-89 caution, >=90 critical)", () => {

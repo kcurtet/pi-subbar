@@ -192,7 +192,7 @@ export type QuotaLevel = "ok" | "caution" | "critical";
 export interface QuotaVerdict {
 	level: QuotaLevel;
 	/** Ventana de tokens que fija el veredicto (la peor presente). */
-	window: "5h" | "7d" | undefined;
+	window: "5h" | "7d";
 	/** % usado de esa ventana (expirada cuenta como 0). */
 	percent: number;
 	/** Reset de esa ventana, si la API lo reporta. */
@@ -215,22 +215,20 @@ const LEVEL_RANK: Record<QuotaLevel, number> = { ok: 0, caution: 1, critical: 2 
 /** Peor de las ventanas de tokens presentes (5h, 7d si existe). MCP es solo
  *  informativo (otro presupuesto): nunca participa en el veredicto. */
 export function quotaVerdict(u: ZaiUsage, now: number): QuotaVerdict {
-	const candidates: Array<{ label: "5h" | "7d"; w: UsageWindow }> = [{ label: "5h", w: u.fiveHour }];
-	if (u.weekly) candidates.push({ label: "7d", w: u.weekly });
-	let worst: { label: "5h" | "7d"; w: UsageWindow; percent: number; score: number } | undefined;
-	for (const c of candidates) {
-		const percent = windowPercent(c.w, now);
-		// score: primero el peor nivel, desempate por % más alto
-		const score = LEVEL_RANK[levelFor(percent)] * 1000 + percent;
-		if (!worst || score > worst.score) worst = { label: c.label, w: c.w, percent, score };
-	}
-	const pick = worst!; // fiveHour siempre está presente (parseZaiUsage lo garantiza)
+	const present = [
+		{ label: "5h" as const, w: u.fiveHour },
+		...(u.weekly ? [{ label: "7d" as const, w: u.weekly }] : []),
+	].map((c) => ({ ...c, percent: windowPercent(c.w, now) }));
+	// Peor primero: nivel más alto, desempate por % más alto.
+	const pick = present.sort(
+		(a, b) => LEVEL_RANK[levelFor(b.percent)] - LEVEL_RANK[levelFor(a.percent)] || b.percent - a.percent,
+	)[0]!; // fiveHour siempre está presente (parseZaiUsage lo garantiza)
 	return { level: levelFor(pick.percent), window: pick.label, percent: pick.percent, resetsAtMs: pick.w.resetsAtMs };
 }
 
 /** Línea de veredicto corta y sin ambigüedad, parseeable por un modelo pequeño. */
 export function verdictText(v: QuotaVerdict, now: number): string {
-	const where = `${v.window ?? "tokens"} at ${v.percent}% used`;
+	const where = `${v.window} at ${v.percent}% used`;
 	if (v.level === "critical") {
 		const reset = v.resetsAtMs !== undefined && v.resetsAtMs > now ? `; reset in ${until(v.resetsAtMs - now)}` : "";
 		return `verdict: CRITICAL — ${where}${reset}: don't start new work, wrap up the current step`;
@@ -247,8 +245,8 @@ export function formatAge(ms: number): string {
 
 /** Línea de una ventana para la tool: `5h: 85% used, ↻2h05m (reset 14:32)`. */
 function quotaWindowLine(label: string, w: UsageWindow, now: number): string {
+	const percent = windowPercent(w, now);
 	const expired = w.resetsAtMs !== undefined && w.resetsAtMs <= now;
-	const percent = expired ? 0 : w.percent;
 	const reset = expired
 		? "reset pending"
 		: w.resetsAtMs === undefined
