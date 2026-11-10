@@ -223,3 +223,143 @@ test("subLines: sin weekly/mcp los omite", () => {
 	assert.ok(!lines.some((l) => l.startsWith("7d")));
 	assert.ok(!lines.some((l) => l.startsWith("mcp")));
 });
+
+// ---------------------------------------------------------------- quotaVerdict()
+import { formatAge, quotaToolText, quotaVerdict } from "../lib.ts";
+
+/** Usage con ventanas custom y resets en el futuro (por defecto semanal ausente). */
+function qUsage(fiveHour: number, weekly?: number, mcp?: number): ZaiUsage {
+	return {
+		plan: undefined,
+		fiveHour: { percent: fiveHour, resetsAtMs: NOW + HOUR },
+		weekly: weekly === undefined ? undefined : { percent: weekly, resetsAtMs: NOW + 5 * 24 * HOUR },
+		mcpMonthly: mcp === undefined ? undefined : { percent: mcp, resetsAtMs: NOW + 20 * 24 * HOUR },
+	};
+}
+
+test("quotaVerdict: umbrales del footer (<75 ok, 75-89 caution, >=90 critical)", () => {
+	const level = (p: number) => quotaVerdict(qUsage(p), NOW).level;
+	assert.equal(level(0), "ok");
+	assert.equal(level(74), "ok");
+	assert.equal(level(75), "caution");
+	assert.equal(level(89), "caution");
+	assert.equal(level(90), "critical");
+	assert.equal(level(100), "critical");
+});
+
+test("quotaVerdict: ventanas asimétricas — la peor ventana de tokens gana", () => {
+	const v = quotaVerdict(qUsage(40, 95), NOW);
+	assert.equal(v.level, "critical");
+	assert.equal(v.window, "7d");
+	assert.equal(v.percent, 95);
+	const v2 = quotaVerdict(qUsage(95, 40), NOW);
+	assert.equal(v2.level, "critical");
+	assert.equal(v2.window, "5h");
+	// mismo nivel: gana el % más alto
+	const tie = quotaVerdict(qUsage(80, 85), NOW);
+	assert.equal(tie.level, "caution");
+	assert.equal(tie.window, "7d");
+	assert.equal(tie.percent, 85);
+});
+
+test("quotaVerdict: mcp mensual es informativo, no participa en el veredicto", () => {
+	const v = quotaVerdict(qUsage(30, 50, 95), NOW);
+	assert.equal(v.level, "ok");
+	assert.equal(v.window, "7d"); // la peor de las presentes
+	assert.equal(v.percent, 50);
+});
+
+test("quotaVerdict: ventana expirada cuenta como 0%", () => {
+	const v = quotaVerdict(usage({ weekly: undefined, fiveHour: { percent: 85, resetsAtMs: NOW - 1000 } }), NOW);
+	assert.equal(v.level, "ok");
+	assert.equal(v.percent, 0);
+	// la semanal expirada no arrastra el veredicto: decide la 5h presente
+	const v2 = quotaVerdict(
+		usage({ fiveHour: { percent: 80, resetsAtMs: NOW + HOUR }, weekly: { percent: 95, resetsAtMs: NOW - 1000 } }),
+		NOW,
+	);
+	assert.equal(v2.level, "caution");
+	assert.equal(v2.window, "5h");
+	assert.equal(v2.percent, 80);
+});
+
+test("quotaVerdict: semanal ausente → veredicto solo con 5h", () => {
+	const v = quotaVerdict(qUsage(92), NOW);
+	assert.equal(v.level, "critical");
+	assert.equal(v.window, "5h");
+	assert.equal(v.percent, 92);
+	assert.deepEqual(v.resetsAtMs, NOW + HOUR);
+});
+
+// ---------------------------------------------------------------- quotaToolText()
+test("quotaToolText: bloque completo — plan, ventanas, mcp informativo, edad y veredicto", () => {
+	const lines = quotaToolText({
+		usage: {
+			plan: "GLM Coding Plan (Max)",
+			fiveHour: { percent: 85, resetsAtMs: NOW + 125 * 60_000 },
+			weekly: { percent: 12, resetsAtMs: NOW + (3 * 24 + 2) * HOUR },
+			mcpMonthly: { percent: 30, resetsAtMs: NOW + 20 * 24 * HOUR },
+		},
+		now: NOW,
+		ageMs: 25_000,
+	});
+	assert.equal(lines[0], "GLM Coding Plan (Max)");
+	const h5 = lines.find((l) => l.startsWith("5h:"))!;
+	assert.ok(h5.includes("85% used") && h5.includes("↻2h05m"), h5);
+	assert.ok(h5.includes(formatResetClock(NOW + 125 * 60_000)), h5);
+	const w7 = lines.find((l) => l.startsWith("7d:"))!;
+	assert.ok(w7.includes("12% used") && w7.includes("↻3d2h"), w7);
+	const mcp = lines.find((l) => l.startsWith("mcp:"))!;
+	assert.ok(mcp.includes("30% used"), mcp);
+	assert.ok(mcp.includes("informational"), mcp);
+	assert.ok(lines.includes("data age: 25s"), lines.join("\n"));
+	const verdict = lines.find((l) => l.startsWith("verdict:"))!;
+	assert.ok(verdict.includes("CAUTION") && verdict.includes("5h") && verdict.includes("85%"), verdict);
+	// orden: plan < 5h < 7d < mcp < edad < veredicto
+	const at = (pred: (l: string) => boolean) => lines.findIndex(pred);
+	assert.ok(
+		at((l) => l.startsWith("5h:")) < at((l) => l.startsWith("7d:")) &&
+			at((l) => l.startsWith("7d:")) < at((l) => l.startsWith("mcp:")) &&
+			at((l) => l.startsWith("mcp:")) < at((l) => l === "data age: 25s") &&
+			at((l) => l === "data age: 25s") < at((l) => l.startsWith("verdict:")),
+		lines.join("\n"),
+	);
+});
+
+test("quotaToolText: sin weekly/mcp omite sus líneas", () => {
+	const lines = quotaToolText({ usage: usage({ weekly: undefined }), now: NOW, ageMs: 5_000 });
+	assert.ok(!lines.some((l) => l.startsWith("7d:")), lines.join("\n"));
+	assert.ok(!lines.some((l) => l.startsWith("mcp:")), lines.join("\n"));
+});
+
+test("quotaToolText: fetch fallando → línea stale con edad y error", () => {
+	const lines = quotaToolText({ usage: usage(), now: NOW, ageMs: 3 * 60_000, error: "HTTP 429 from https://api.z.ai/api/monitor/usage/quota/limit" });
+	assert.ok(lines.some((l) => l.startsWith("stale 3m: HTTP 429")), lines.join("\n"));
+	assert.ok(!lines.some((l) => l.startsWith("data age")), "sin línea data age redundante en stale");
+});
+
+test("quotaToolText: ventana expirada → 0% y reset pendiente, sin countdown negativo", () => {
+	const lines = quotaToolText({ usage: usage({ weekly: undefined, fiveHour: { percent: 85, resetsAtMs: NOW - 1000 } }), now: NOW, ageMs: 2_000 });
+	const h5 = lines.find((l) => l.startsWith("5h:"))!;
+	assert.ok(h5.includes("0% used"), h5);
+	assert.ok(h5.includes("reset pending"), h5);
+	assert.ok(!h5.includes("↻-"), h5);
+	assert.ok(lines.find((l) => l.startsWith("verdict:"))!.includes("OK"), lines.join("\n"));
+});
+
+test("quotaToolText: critical incluye reset en el veredicto", () => {
+	const lines = quotaToolText({ usage: usage({ weekly: undefined, fiveHour: { percent: 95, resetsAtMs: NOW + 125 * 60_000 } }), now: NOW, ageMs: 1_000 });
+	const verdict = lines.find((l) => l.startsWith("verdict:"))!;
+	assert.ok(verdict.includes("CRITICAL"), verdict);
+	assert.ok(verdict.includes("don't start new work"), verdict);
+	assert.ok(verdict.includes("reset in 2h05m"), verdict);
+});
+
+// ---------------------------------------------------------------- formatAge()
+test("formatAge: segundos bajo el minuto, luego delega en until", () => {
+	assert.equal(formatAge(0), "0s");
+	assert.equal(formatAge(45_000), "45s");
+	assert.equal(formatAge(59_999), "59s");
+	assert.equal(formatAge(60_000), "1m");
+	assert.equal(formatAge(125 * 60_000), "2h05m");
+});

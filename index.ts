@@ -6,9 +6,10 @@
  *   5h ━━━━━── 85% ↻2h 7d ━─ 12% ↻3d
  */
 import { readStoredCredential, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import os from "node:os";
 import path from "node:path";
-import { footerSegments, parseZaiUsage, providerFor, subLines, type ZaiUsage } from "./lib.ts";
+import { footerSegments, parseZaiUsage, providerFor, quotaToolText, subLines, type ZaiUsage } from "./lib.ts";
 
 const STATUS_KEY = "subbar";
 const MESSAGE_TYPE = "pi-subbar-sub";
@@ -193,8 +194,55 @@ function startTimers(state: State): void {
 	}, COUNTDOWN_RENDER_MS);
 }
 
+/** Resultado de la tool quota: siempre texto + details estable, isError opcional. */
+function toolResult(text: string, isError = false) {
+	return { content: [{ type: "text" as const, text }], details: {}, isError };
+}
+
 export default function subbar(pi: ExtensionAPI): void {
 	const state: State = { lastFetchAt: 0, generation: 0 };
+
+	// Tool `quota`: lectura/formateo sobre la misma fuente de verdad que el
+	// footer (state + refreshUsage con TTL y dedup in-flight), para que el
+	// agente decida parar/aflojar antes de chocar con el 429. Se registra una
+	// vez al cargar; el caso no-zai se responde con texto explicativo (sin
+	// churn de registro en model_select).
+	pi.registerTool({
+		name: "quota",
+		label: "Quota",
+		description:
+			"Check the remaining Z.ai/GLM coding-plan quota: 5h rolling and weekly token windows (the weekly one may be absent), MCP monthly budget, data age, and a derived verdict (OK / CAUTION at 75%+ / CRITICAL at 90%+) with time-to-reset. Read-only and cached; refresh=true bypasses the 30s TTL reusing any in-flight fetch.",
+		promptSnippet: "quota: remaining GLM/Z.ai coding-plan quota (5h/7d windows, resets, verdict)",
+		promptGuidelines: [
+			"Call quota before starting long multi-step work, or when the user asks about GLM/Z.ai rate limits; on a CRITICAL verdict don't start new work — report the verdict and its reset time instead.",
+		],
+		parameters: Type.Object({
+			refresh: Type.Optional(
+				Type.Boolean({ description: "Force a fetch bypassing the 30s cache TTL (still reuses any in-flight request)" }),
+			),
+		}),
+		execute: async (_toolCallId, params) => {
+			try {
+				if (!state.providerId || !providerFor(state.providerId)) {
+					return toolResult(`active provider ${state.providerId ?? "none"} is not zai; quota not available`, true);
+				}
+				// Cache por defecto (TTL 30s); refresh=true o cache vacía fuerza el fetch
+				// — refreshUsage SIEMPRE reutiliza el dedup in-flight, nunca pide en paralelo.
+				await refreshUsage(state, params.refresh === true || !state.usage);
+				const usage = state.usage;
+				if (!usage) {
+					return toolResult(`quota: no data — ${state.error ?? "fetch failed"}`, true);
+				}
+				const now = Date.now();
+				// Si el fetch está fallando, state.error sigue seteado y quotaToolText
+				// marca el dato como stale con su edad ("stale 3m: HTTP 429").
+				return toolResult(quotaToolText({ usage, now, ageMs: now - state.lastFetchAt, error: state.error }).join("\n"));
+			} catch (error) {
+				// Degradación: nunca lanzar al agente ni devolver vacío.
+				return toolResult(`quota: error — ${error instanceof Error ? error.message : String(error)}`, true);
+			}
+		},
+	});
 
 	pi.on("session_start", async (_event, ctx) => {
 		// Solo session_start instala state.ctx (startup/new/fork/switch/reload).

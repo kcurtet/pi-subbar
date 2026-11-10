@@ -183,3 +183,99 @@ export function subLines(u: ZaiUsage, now: number): string[] {
 	if (u.mcpMonthly) lines.push(subLine("mcp", u.mcpMonthly, now));
 	return lines;
 }
+
+// ---------------------------------------------------------------- tool quota
+
+export type QuotaLevel = "ok" | "caution" | "critical";
+
+/** Veredicto derivado de las ventanas de tokens (mcp no participa). */
+export interface QuotaVerdict {
+	level: QuotaLevel;
+	/** Ventana de tokens que fija el veredicto (la peor presente). */
+	window: "5h" | "7d" | undefined;
+	/** % usado de esa ventana (expirada cuenta como 0). */
+	percent: number;
+	/** Reset de esa ventana, si la API lo reporta. */
+	resetsAtMs: number | undefined;
+}
+
+/** % efectivo de una ventana: reset ya pasado cuenta como 0, como el footer. */
+function windowPercent(w: UsageWindow, now: number): number {
+	return w.resetsAtMs !== undefined && w.resetsAtMs <= now ? 0 : w.percent;
+}
+
+/** Nivel según los umbrales del footer (colorFor: ≥90 error, ≥75 warning). */
+function levelFor(percent: number): QuotaLevel {
+	const c = colorFor(percent);
+	return c === "error" ? "critical" : c === "warning" ? "caution" : "ok";
+}
+
+const LEVEL_RANK: Record<QuotaLevel, number> = { ok: 0, caution: 1, critical: 2 };
+
+/** Peor de las ventanas de tokens presentes (5h, 7d si existe). MCP es solo
+ *  informativo (otro presupuesto): nunca participa en el veredicto. */
+export function quotaVerdict(u: ZaiUsage, now: number): QuotaVerdict {
+	const candidates: Array<{ label: "5h" | "7d"; w: UsageWindow }> = [{ label: "5h", w: u.fiveHour }];
+	if (u.weekly) candidates.push({ label: "7d", w: u.weekly });
+	let worst: { label: "5h" | "7d"; w: UsageWindow; percent: number; score: number } | undefined;
+	for (const c of candidates) {
+		const percent = windowPercent(c.w, now);
+		// score: primero el peor nivel, desempate por % más alto
+		const score = LEVEL_RANK[levelFor(percent)] * 1000 + percent;
+		if (!worst || score > worst.score) worst = { label: c.label, w: c.w, percent, score };
+	}
+	const pick = worst!; // fiveHour siempre está presente (parseZaiUsage lo garantiza)
+	return { level: levelFor(pick.percent), window: pick.label, percent: pick.percent, resetsAtMs: pick.w.resetsAtMs };
+}
+
+/** Línea de veredicto corta y sin ambigüedad, parseeable por un modelo pequeño. */
+export function verdictText(v: QuotaVerdict, now: number): string {
+	const where = `${v.window ?? "tokens"} at ${v.percent}% used`;
+	if (v.level === "critical") {
+		const reset = v.resetsAtMs !== undefined && v.resetsAtMs > now ? `; reset in ${until(v.resetsAtMs - now)}` : "";
+		return `verdict: CRITICAL — ${where}${reset}: don't start new work, wrap up the current step`;
+	}
+	if (v.level === "caution") return `verdict: CAUTION — ${where}: pace down, keep steps short`;
+	return `verdict: OK — ${where}: safe to continue`;
+}
+
+/** Edad del dato: "45s" bajo el minuto, luego until() ("3m", "2h05m"). */
+export function formatAge(ms: number): string {
+	if (ms < 60_000) return `${Math.max(0, Math.floor(ms / 1000))}s`;
+	return until(ms);
+}
+
+/** Línea de una ventana para la tool: `5h: 85% used, ↻2h05m (reset 14:32)`. */
+function quotaWindowLine(label: string, w: UsageWindow, now: number): string {
+	const expired = w.resetsAtMs !== undefined && w.resetsAtMs <= now;
+	const percent = expired ? 0 : w.percent;
+	const reset = expired
+		? "reset pending"
+		: w.resetsAtMs === undefined
+			? "reset time unknown"
+			: `↻${until(w.resetsAtMs - now)} (reset ${formatResetClock(w.resetsAtMs)})`;
+	return `${label}: ${percent}% used, ${reset}`;
+}
+
+export interface QuotaToolInput {
+	usage: ZaiUsage;
+	/** Instante de referencia (epoch ms). */
+	now: number;
+	/** Edad del dato cacheado (ms). */
+	ageMs: number;
+	/** Error del último fetch, si está fallando (dato stale). */
+	error?: string | undefined;
+}
+
+/** Líneas del bloque que devuelve la tool `quota` (index.ts las une con \n). */
+export function quotaToolText({ usage: u, now, ageMs, error }: QuotaToolInput): string[] {
+	const lines: string[] = [];
+	if (u.plan) lines.push(u.plan);
+	lines.push(quotaWindowLine("5h", u.fiveHour, now));
+	if (u.weekly) lines.push(quotaWindowLine("7d", u.weekly, now));
+	if (u.mcpMonthly) lines.push(`${quotaWindowLine("mcp", u.mcpMonthly, now)} — informational, not in verdict`);
+	// Fetch fallando con cache previa: edad + error con marca de stale ("stale 3m: HTTP 429").
+	lines.push(error ? `stale ${formatAge(ageMs)}: ${error}` : `data age: ${formatAge(ageMs)}`);
+	lines.push(verdictText(quotaVerdict(u, now), now));
+	return lines;
+}
